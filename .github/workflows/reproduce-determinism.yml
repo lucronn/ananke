@@ -1,0 +1,119 @@
+name: Reproduce extraction and snapshot behavior
+
+on:
+  push:
+    branches: [reproduce/december-determinism]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    if: github.repository == 'lucronn/ananke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: 95fbbfb65cbc50161a1fefce48c795f7f97312f6
+            change: baseline
+          - revision: b8268206e598544a0cd5b9e00c49a8aa4b9b0dd9
+            change: extraction
+          - revision: 09beee2f75c8b3a1151ce8b7f1e02961124638ef
+            change: snapshots
+    name: Compare both cases on ${{ matrix.change }}
+    env:
+      CHANGE: ${{ matrix.change }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.14.0'
+          package-manager-cache: false
+      - name: Record environment
+        run: |
+          git rev-parse HEAD
+          node -p 'process.platform + " " + process.arch + " " + process.version'
+          npm --version
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - name: Compare one 30-day extraction with 30 daily steps
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { createDeposit, createExtractionState, assignWorkers, stepExtraction } from "./dist/src/resources.js";
+          import { q } from "./dist/src/units.js";
+
+          function simulate(daysPerStep) {
+            const deposit = createDeposit("silver-1", "p1", "silver", q(0.8), 500);
+            const state = createExtractionState(deposit.depositId);
+            assignWorkers(deposit, state, 500);
+            const polity = {
+              id: "p1", name: "P1", factionId: "f1", locationIds: [],
+              population: 50000, treasury_cu: 0, techEra: 5,
+              militaryStrength_Q: q(0.5), stabilityQ: q(0.7), moraleQ: q(0.7),
+            };
+            for (let day = 0; day < 30; day += daysPerStep) {
+              stepExtraction(deposit, state, polity, daysPerStep);
+            }
+            return {
+              treasury_cu: polity.treasury_cu,
+              cumulativeYield_cu: state.cumulativeYield_cu,
+              richness_Q: deposit.richness_Q,
+            };
+          }
+
+          const batch = simulate(30);
+          const daily = simulate(1);
+          console.table({ batch, daily });
+          assert.deepEqual(daily, { treasury_cu: 151348, cumulativeYield_cu: 151348, richness_Q: 432 });
+          if (process.env.CHANGE === "extraction") {
+            assert.deepEqual(batch, daily);
+          } else {
+            assert.deepEqual(batch, { treasury_cu: 216000, cumulativeYield_cu: 216000, richness_Q: 0 });
+          }
+          NODE
+      - name: Compare snapshots of the same world at two wall-clock times
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { createWorld } from "./dist/src/world-factory.js";
+          import {
+            exportWorldState, exportLegacyV1WorldState, importWorldState, resetSerializationContext,
+          } from "./dist/src/serialization/binary.js";
+
+          const world = createWorld(42, []);
+          function snapshot(serialize, timeMs) {
+            const clock = Date.now;
+            resetSerializationContext();
+            try {
+              Date.now = () => timeMs;
+              return Buffer.from(serialize(world));
+            } finally {
+              Date.now = clock;
+            }
+          }
+
+          for (const serialize of [exportWorldState, exportLegacyV1WorldState]) {
+            const first = snapshot(serialize, 1000);
+            const second = snapshot(serialize, 2000);
+            const stamps = [first, second].map(bytes => bytes.readBigUInt64LE(8));
+            console.log(serialize.name, { seed: world.seed, stamps, identical: first.equals(second) });
+            assert.deepEqual(first.subarray(0, 8), second.subarray(0, 8));
+            assert.deepEqual(first.subarray(16), second.subarray(16));
+            const fixed = process.env.CHANGE === "snapshots";
+            assert.deepEqual(stamps, fixed ? [0n, 0n] : [1000n, 2000n]);
+            assert.equal(first.equals(second), fixed);
+            for (const bytes of [first, second]) {
+              resetSerializationContext();
+              assert.deepEqual(importWorldState(bytes), world);
+            }
+          }
+          NODE
+      - name: Run the relevant regression suites
+        run: npx --no-install vitest run test/resources.test.ts test/serialization/roundtrip.spec.ts test/protocol-formats-roundtrip.test.ts
+      - run: npm run check-trust-dashboard-artifacts
